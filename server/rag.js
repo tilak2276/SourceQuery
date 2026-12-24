@@ -2,6 +2,37 @@ import Anthropic from '@anthropic-ai/sdk';
 import { pipeline } from '@huggingface/transformers';
 import pdf from 'pdf-parse/lib/pdf-parse.js';
 
+const DEFAULT_OPENAI_COMPAT_BASE = 'https://generativelanguage.googleapis.com/v1beta/openai/';
+const DEFAULT_OPENAI_COMPAT_MODEL = 'gemini-3.5-flash-lite';
+
+export function buildOpenAICompatUrl(baseUrl = DEFAULT_OPENAI_COMPAT_BASE) {
+  const trimmed = (baseUrl || DEFAULT_OPENAI_COMPAT_BASE).trim().replace(/\/+$/, '');
+  return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`;
+}
+
+export function getConfiguredProvider() {
+  const provider = (process.env.LLM_PROVIDER || 'ollama').trim().toLowerCase();
+  if (provider === 'openai-compat' || provider === 'openai' || provider === 'gemini') {
+    return {
+      provider: 'openai-compat',
+      configuredModel: process.env.LLM_MODEL || DEFAULT_OPENAI_COMPAT_MODEL,
+      baseUrl: process.env.LLM_BASE_URL || DEFAULT_OPENAI_COMPAT_BASE,
+    };
+  }
+  if (provider === 'anthropic') {
+    return {
+      provider: 'anthropic',
+      configuredModel: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
+      baseUrl: 'https://api.anthropic.com',
+    };
+  }
+  return {
+    provider: 'ollama',
+    configuredModel: process.env.OLLAMA_MODEL || 'llama3.2',
+    baseUrl: 'http://127.0.0.1:11434',
+  };
+}
+
 async function renderPage(pageData) {
   const textContent = await pageData.getTextContent({
     normalizeWhitespace: false,
@@ -99,13 +130,32 @@ export function buildPrompt(question, sources) {
 }
 
 export async function getOllamaStatus() {
-  const configuredModel =
-    process.env.LLM_PROVIDER === 'anthropic'
-      ? process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5'
-      : process.env.OLLAMA_MODEL || 'llama3.2';
+  const { provider, configuredModel, baseUrl } = getConfiguredProvider();
 
-  if (process.env.LLM_PROVIDER === 'anthropic') {
-    return { provider: 'anthropic', online: Boolean(process.env.ANTHROPIC_API_KEY), configuredModel, installed: [], loaded: [] };
+  if (provider === 'openai-compat') {
+    const hasKey = Boolean(process.env.LLM_API_KEY?.trim());
+    return {
+      provider: 'openai-compat',
+      online: hasKey,
+      configuredModel,
+      baseUrl,
+      installed: [],
+      loaded: [],
+      hint: hasKey ? '' : 'Set LLM_API_KEY in server/.env to enable cloud answers.',
+    };
+  }
+
+  if (provider === 'anthropic') {
+    const hasKey = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
+    return {
+      provider: 'anthropic',
+      online: hasKey,
+      configuredModel,
+      baseUrl,
+      installed: [],
+      loaded: [],
+      hint: hasKey ? '' : 'Set ANTHROPIC_API_KEY in server/.env to enable Claude.',
+    };
   }
 
   try {
@@ -115,7 +165,7 @@ export async function getOllamaStatus() {
       fetch('http://127.0.0.1:11434/api/ps', { signal }),
     ]);
     if (!tagsRes.ok || !psRes.ok) {
-      return { provider: 'ollama', online: false, configuredModel, installed: [], loaded: [] };
+      return { provider: 'ollama', online: false, configuredModel, baseUrl, installed: [], loaded: [] };
     }
     const tags = await tagsRes.json();
     const ps = await psRes.json();
@@ -123,6 +173,7 @@ export async function getOllamaStatus() {
       provider: 'ollama',
       online: true,
       configuredModel,
+      baseUrl,
       installed: (tags.models || []).map(m => ({ name: m.name, sizeBytes: m.size })),
       loaded: (ps.models || []).map(m => ({
         name: m.name,
@@ -136,7 +187,7 @@ export async function getOllamaStatus() {
       })),
     };
   } catch {
-    return { provider: 'ollama', online: false, configuredModel, installed: [], loaded: [] };
+    return { provider: 'ollama', online: false, configuredModel, baseUrl, installed: [], loaded: [] };
   }
 }
 
@@ -150,10 +201,34 @@ async function readOllamaError(res) {
   }
 }
 
-// Ollama (free, runs on your computer) is the default. Claude is optional.
-export async function answer(question, sources) {
-  const prompt = buildPrompt(question, sources);
-  return process.env.LLM_PROVIDER === 'anthropic' ? askClaude(prompt) : askOllama(prompt);
+async function readApiError(res) {
+  const body = await res.text().catch(() => '');
+  try {
+    const data = JSON.parse(body);
+    if (Array.isArray(data) && data[0]?.error?.message) return data[0].error.message;
+    return data.error?.message || data.error || data.message || `HTTP ${res.status}`;
+  } catch {
+    return body.trim() || `HTTP ${res.status}`;
+  }
+}
+
+// Routes a raw system + user prompt to the configured LLM provider.
+export async function completeText(system, content, { maxTokens = 1024 } = {}) {
+  const { provider, configuredModel } = getConfiguredProvider();
+  if (provider === 'openai-compat') {
+    return askOpenAICompat(content, system, maxTokens);
+  }
+  if (provider === 'anthropic') {
+    return askClaude(content, system, maxTokens);
+  }
+  return askOllama(content, system, configuredModel);
+}
+
+// Supports OpenAI-compatible cloud APIs (Gemini, Groq, OpenRouter), Anthropic, and local Ollama.
+export async function answer(question, sources, options = {}) {
+  const prompt = options.prompt ?? buildPrompt(question, sources);
+  const system = options.system ?? SYSTEM;
+  return completeText(system, prompt, options);
 }
 
 function extractStats(chunk) {
@@ -169,16 +244,23 @@ function extractStats(chunk) {
   };
 }
 
-export async function answerStream(question, sources, onToken, signal) {
-  const prompt = buildPrompt(question, sources);
-  if (process.env.LLM_PROVIDER === 'anthropic') {
+export async function answerStream(question, sources, onToken, signal, options = {}) {
+  const prompt = options.prompt ?? buildPrompt(question, sources);
+  const system = options.system ?? SYSTEM;
+  const { provider, configuredModel } = getConfiguredProvider();
+
+  if (provider === 'openai-compat') {
+    return streamOpenAICompat(prompt, system, onToken, signal);
+  }
+
+  if (provider === 'anthropic') {
     const t0 = Date.now();
-    const full = await askClaude(prompt);
+    const full = await askClaude(prompt, system);
     onToken(full);
     return {
       text: full,
       stats: {
-        model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
+        model: configuredModel,
         promptTokens: 0,
         evalTokens: 0,
         tokensPerSec: null,
@@ -187,14 +269,15 @@ export async function answerStream(question, sources, onToken, signal) {
       },
     };
   }
+
   const res = await fetch('http://127.0.0.1:11434/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal,
     body: JSON.stringify({
-      model: process.env.OLLAMA_MODEL || 'llama3.2',
+      model: configuredModel,
       stream: true,
-      messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: prompt }],
+      messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }],
     }),
   }).catch(err => {
     if (err.name === 'AbortError') throw err;
@@ -229,14 +312,120 @@ export async function answerStream(question, sources, onToken, signal) {
   return { text: full, stats };
 }
 
-async function askOllama(content) {
+function getOpenAICompatConfig() {
+  const apiKey = process.env.LLM_API_KEY?.trim();
+  if (!apiKey) {
+    throw Object.assign(new Error('Missing LLM_API_KEY in server/.env.'), { status: 500 });
+  }
+  const { configuredModel, baseUrl } = getConfiguredProvider();
+  return { apiKey, model: configuredModel, url: buildOpenAICompatUrl(baseUrl) };
+}
+
+async function askOpenAICompat(content, system = SYSTEM, maxTokens = 1024) {
+  const { apiKey, model, url } = getOpenAICompatConfig();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      stream: false,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content },
+      ],
+    }),
+  }).catch(() => {
+    throw new Error('Cannot reach cloud LLM endpoint. Check your internet connection and LLM_BASE_URL.');
+  });
+  if (!res.ok) throw new Error(`Cloud LLM: ${await readApiError(res)}`);
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content || '';
+}
+
+async function streamOpenAICompat(content, system, onToken, signal) {
+  const { apiKey, model, url } = getOpenAICompatConfig();
+  const t0 = Date.now();
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    signal,
+    body: JSON.stringify({
+      model,
+      stream: true,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content },
+      ],
+    }),
+  }).catch(err => {
+    if (err.name === 'AbortError') throw err;
+    throw new Error('Cannot reach cloud LLM endpoint. Check your internet connection and LLM_BASE_URL.');
+  });
+  if (!res.ok) throw new Error(`Cloud LLM: ${await readApiError(res)}`);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let full = '';
+  let usage = null;
+  let resolvedModel = model;
+
+  const handleLine = rawLine => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    const chunk = JSON.parse(payload);
+    if (chunk.error) throw new Error(`Cloud LLM: ${chunk.error.message || chunk.error}`);
+    if (chunk.model) resolvedModel = chunk.model;
+    if (chunk.usage) usage = chunk.usage;
+    const token = chunk.choices?.[0]?.delta?.content || '';
+    if (token) {
+      full += token;
+      onToken(token);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) handleLine(line);
+  }
+  handleLine(buffer);
+
+  const totalMs = Date.now() - t0;
+  const evalTokens = usage?.completion_tokens || 0;
+  return {
+    text: full,
+    stats: {
+      model: resolvedModel,
+      promptTokens: usage?.prompt_tokens || 0,
+      evalTokens,
+      tokensPerSec: evalTokens > 0 && totalMs > 0 ? Number((evalTokens / (totalMs / 1000)).toFixed(1)) : null,
+      loadMs: 0,
+      totalMs,
+    },
+  };
+}
+
+async function askOllama(content, system = SYSTEM, model = process.env.OLLAMA_MODEL || 'llama3.2') {
   const res = await fetch('http://127.0.0.1:11434/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: process.env.OLLAMA_MODEL || 'llama3.2',
+      model,
       stream: false,
-      messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content }],
+      messages: [{ role: 'system', content: system }, { role: 'user', content }],
     }),
   }).catch(() => { throw new Error('Cannot reach Ollama. Is it installed and running?'); });
   if (!res.ok) throw new Error(`Ollama: ${await readOllamaError(res)}`);
@@ -244,11 +433,11 @@ async function askOllama(content) {
   return data.message.content;
 }
 
-async function askClaude(content) {
+async function askClaude(content, system = SYSTEM, maxTokens = 1024) {
   const message = await new Anthropic().messages.create({
     model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
-    max_tokens: 1024,
-    system: SYSTEM,
+    max_tokens: maxTokens,
+    system,
     messages: [{ role: 'user', content }],
   });
   return message.content.filter(b => b.type === 'text').map(b => b.text).join('');

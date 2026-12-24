@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractPages, chunkText, chunkPages, topK } from './rag.js';
+import { extractPages, chunkText, chunkPages, topK, buildOpenAICompatUrl } from './rag.js';
+import {
+  parseGitHubUrl,
+  filterRepoFiles,
+  scorePathMatch,
+  selectRelevantFiles,
+  formatFileSources,
+  buildRepoPrompt,
+} from './github.js';
 
 function makeMultiPagePdf(pageTexts) {
   const kids = [];
@@ -104,4 +112,101 @@ test('extractPages rejects unsupported extensions with 400', async () => {
     () => extractPages({ originalname: 'data.csv', buffer: Buffer.from('a,b') }),
     err => err.status === 400 && /PDF, TXT or MD/.test(err.message)
   );
+});
+
+test('buildOpenAICompatUrl normalizes trailing slashes and existing suffix', () => {
+  assert.equal(
+    buildOpenAICompatUrl('https://generativelanguage.googleapis.com/v1beta/openai/'),
+    'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
+  );
+  assert.equal(
+    buildOpenAICompatUrl('https://api.groq.com/openai/v1'),
+    'https://api.groq.com/openai/v1/chat/completions'
+  );
+  assert.equal(
+    buildOpenAICompatUrl('https://example.com/v1/chat/completions'),
+    'https://example.com/v1/chat/completions'
+  );
+});
+
+test('parseGitHubUrl parses URLs, shorthand, .git, and /tree paths', () => {
+  const basic = parseGitHubUrl('https://github.com/facebook/react.git');
+  assert.equal(basic.owner, 'facebook');
+  assert.equal(basic.repo, 'react');
+  assert.equal(basic.branch, '');
+  assert.equal(basic.subpath, '');
+
+  const shorthand = parseGitHubUrl('vercel/next.js');
+  assert.equal(shorthand.owner, 'vercel');
+  assert.equal(shorthand.repo, 'next.js');
+
+  const tree = parseGitHubUrl('https://github.com/org/app/tree/dev/packages/api');
+  assert.equal(tree.owner, 'org');
+  assert.equal(tree.repo, 'app');
+  assert.equal(tree.branch, 'dev');
+  assert.equal(tree.subpath, 'packages/api');
+});
+
+test('parseGitHubUrl rejects non-github hosts and malformed URLs', () => {
+  assert.throws(() => parseGitHubUrl('https://gitlab.com/org/repo'), err => err.status === 400);
+  assert.throws(() => parseGitHubUrl('https://evil.com/github.com/repo'), err => err.status === 400);
+  assert.throws(() => parseGitHubUrl('https://github.com/onlyowner'), err => err.status === 400);
+});
+
+test('filterRepoFiles excludes ignored dirs, lockfiles, binaries, and respects subpath', () => {
+  const files = filterRepoFiles([
+    { type: 'blob', path: 'README.md', size: 120 },
+    { type: 'blob', path: 'src/index.js', size: 500 },
+    { type: 'blob', path: 'src/logo.png', size: 800 },
+    { type: 'blob', path: 'node_modules/pkg/index.js', size: 300 },
+    { type: 'blob', path: 'package-lock.json', size: 2000 },
+    { type: 'blob', path: 'src/app.min.js', size: 200 },
+    { type: 'blob', path: 'src/huge.js', size: 500000 },
+    { type: 'tree', path: 'src', size: 0 },
+  ], 'src');
+  assert.deepEqual(files.map(f => f.path), ['src/index.js']);
+});
+
+test('selectRelevantFiles validates LLM output and falls back to keyword scoring', async () => {
+  const files = [
+    { path: 'README.md', size: 100 },
+    { path: 'src/auth.js', size: 200 },
+    { path: 'src/db.js', size: 200 },
+    { path: 'src/ui/App.jsx', size: 200 },
+    { path: 'src/utils.js', size: 200 },
+    { path: 'tests/auth.test.js', size: 200 },
+    { path: 'package.json', size: 200 },
+  ];
+
+  const picked = await selectRelevantFiles(
+    'How does auth work?',
+    files,
+    async () => '```json\n["src/auth.js", "fake/hallucinated.js", "tests/auth.test.js"]\n```',
+    4
+  );
+  assert.deepEqual(picked.map(f => f.path), ['src/auth.js', 'tests/auth.test.js']);
+
+  const fallback = await selectRelevantFiles(
+    'How is auth implemented?',
+    files,
+    async () => 'not valid json',
+    3
+  );
+  assert.ok(fallback.some(f => f.path === 'src/auth.js'));
+  assert.equal(fallback.length, 3);
+  assert.ok(scorePathMatch('database db', files, 2).some(f => f.path === 'src/db.js'));
+});
+
+test('formatFileSources and buildRepoPrompt preserve lines and GitHub blob links', () => {
+  const sources = formatFileSources('org', 'repo', 'main', [
+    { path: 'src/a b.js', text: 'line1\nline2', lineCount: 2, truncated: false },
+  ]);
+  assert.equal(sources[0].isCode, true);
+  assert.equal(sources[0].endLine, 2);
+  assert.equal(sources[0].url, 'https://github.com/org/repo/blob/main/src/a%20b.js');
+
+  const prompt = buildRepoPrompt('what happens?', 'org/repo', 'main', sources, 10);
+  assert.match(prompt, /1 \| line1/);
+  assert.match(prompt, /2 \| line2/);
+  assert.match(prompt, /\[1\] src\/a b\.js/);
 });

@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 
 const STORAGE_KEY = 'rag-qa-turns';
-const STARTERS = [
+const DOC_STARTERS = [
   'Summarize the main points of this document.',
   'What key numbers, dates, or deadlines are mentioned?',
   'List the most important skills, policies, or requirements.',
+];
+const REPO_STARTERS = [
+  'What does this repository do and how is it structured?',
+  'Walk me through the main entry point and core flow.',
+  'Where are the API routes, config, or key logic defined?',
 ];
 
 async function api(path, options) {
@@ -24,7 +29,7 @@ function loadTurns() {
   }
 }
 
-async function streamAsk(payload, { onSources, onMeta, onToken, onDone }) {
+async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone }) {
   const res = await fetch('/api/ask/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -52,7 +57,8 @@ async function streamAsk(payload, { onSources, onMeta, onToken, onDone }) {
       }
       if (!dataLine) continue;
       const data = JSON.parse(dataLine);
-      if (event === 'sources') onSources(data);
+      if (event === 'status') onStatus?.(data.message);
+      else if (event === 'sources') onSources(data);
       else if (event === 'meta') onMeta?.(data);
       else if (event === 'token') onToken(data.token);
       else if (event === 'done') onDone?.(data);
@@ -162,9 +168,34 @@ const IconCopy = () => (
   </svg>
 );
 
+function providerLabel(status) {
+  if (!status) return 'LLM';
+  if (status.provider === 'openai-compat') return 'Cloud API';
+  if (status.provider === 'anthropic') return 'Anthropic';
+  return 'Ollama';
+}
+
+const IconGitHub = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+    <path d="M12 .5a12 12 0 0 0-3.79 23.4c.6.1.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.1-.75.08-.73.08-.73 1.21.08 1.85 1.24 1.85 1.24 1.08 1.85 2.83 1.32 3.52 1.01.11-.78.42-1.32.76-1.62-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.69.83.57A12 12 0 0 0 12 .5z" />
+  </svg>
+);
+
+const IconExternal = () => (
+  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    <polyline points="15 3 21 3 21 9" />
+    <line x1="10" y1="14" x2="21" y2="3" />
+  </svg>
+);
+
 export default function App() {
   const [docs, setDocs] = useState([]);
   const [docId, setDocId] = useState('');
+  const [sourceTab, setSourceTab] = useState('file');
+  const [repoUrl, setRepoUrl] = useState('');
+  const [repoBranch, setRepoBranch] = useState('');
+  const [repoSubpath, setRepoSubpath] = useState('');
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState(loadTurns);
   const [busy, setBusy] = useState('');
@@ -180,8 +211,12 @@ export default function App() {
   const fileInputRef = useRef(null);
 
   const selectedDoc = docs.find(d => d._id === docId);
+  const isRepoSelected = selectedDoc?.sourceType === 'github';
+  const uploadedFileCount = docs.filter(d => d.sourceType !== 'github').length;
   const loadedModel = status?.loaded?.[0] || null;
   const inspectedTurn = inspectIdx !== null ? turns[inspectIdx] : [...turns].reverse().find(t => t.meta);
+  const starters = isRepoSelected ? REPO_STARTERS : DOC_STARTERS;
+  const readyLabel = status?.configuredModel ? `Ready · ${status.configuredModel}` : 'Ready';
 
   const load = async () => setDocs(await api('/documents'));
   const loadStatus = async () => {
@@ -269,7 +304,28 @@ export default function App() {
     uploadFile(e.dataTransfer.files?.[0]);
   };
 
-  const remove = id => run('Deleting document…', async () => {
+  const connectRepo = e => {
+    e.preventDefault();
+    if (!repoUrl.trim() || busy) return;
+    run('Connecting GitHub repo…', async () => {
+      const added = await api('/github', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: repoUrl.trim(),
+          branch: repoBranch.trim(),
+          subpath: repoSubpath.trim(),
+        }),
+      });
+      setRepoUrl('');
+      setRepoBranch('');
+      setRepoSubpath('');
+      await load();
+      if (added?._id) setDocId(added._id);
+    });
+  };
+
+  const remove = id => run('Removing item…', async () => {
     await api('/documents/' + id, { method: 'DELETE' });
     if (docId === id) setDocId('');
     await load();
@@ -280,13 +336,16 @@ export default function App() {
     if (!q || busy) return;
     const turnIdx = turns.length;
     setQuestion('');
-    setBusy('Reading sources…');
+    setBusy(isRepoSelected ? 'Fetching repo file tree…' : 'Reading sources…');
     setError('');
     setTurns(t => [...t, { question: q, answer: '', sources: [], streaming: true }]);
 
     streamAsk(
       { question: q, docId },
       {
+        onStatus: msg => {
+          if (msg) setBusy(msg);
+        },
         onSources: sources => {
           setBusy(sources.length ? 'Writing answer…' : '');
           setTurns(t => t.map((item, i) => (i === turnIdx ? { ...item, sources } : item)));
@@ -324,28 +383,90 @@ export default function App() {
         <div className="brand">
           <div className="brand-mark"><IconLogo /></div>
           <div>
-            <h1>DocuQuery</h1>
-            <span className="brand-sub">RAG · Ollama · Atlas</span>
+            <h1>SourceQuery</h1>
+            <span className="brand-sub">Docs &amp; GitHub · RAG · Cloud LLM</span>
           </div>
         </div>
 
-        <label
-          className={`dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`}
-          onDragOver={e => { e.preventDefault(); if (!busy) setDragging(true); }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={onDrop}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.txt,.md"
-            onChange={onFileChange}
-            disabled={!!busy}
-          />
-          <span className="dropzone-icon"><IconUpload /></span>
-          <span className="dropzone-title">Drop file or click to upload</span>
-          <span className="dropzone-hint">PDF, TXT or MD · Max 10 MB</span>
-        </label>
+        <div className="source-tabs" role="tablist" aria-label="Add source">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sourceTab === 'file'}
+            className={`source-tab ${sourceTab === 'file' ? 'active' : ''}`}
+            onClick={() => setSourceTab('file')}
+          >
+            <IconUpload />
+            <span>Upload</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sourceTab === 'github'}
+            className={`source-tab ${sourceTab === 'github' ? 'active' : ''}`}
+            onClick={() => setSourceTab('github')}
+          >
+            <IconGitHub />
+            <span>GitHub</span>
+          </button>
+        </div>
+
+        {sourceTab === 'file' ? (
+          <label
+            className={`dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`}
+            onDragOver={e => { e.preventDefault(); if (!busy) setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={onDrop}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.txt,.md"
+              onChange={onFileChange}
+              disabled={!!busy}
+            />
+            <span className="dropzone-icon"><IconUpload /></span>
+            <span className="dropzone-title">Drop file or click to upload</span>
+            <span className="dropzone-hint">PDF, TXT or MD · Max 10 MB</span>
+          </label>
+        ) : (
+          <form className="gh-form" onSubmit={connectRepo}>
+            <input
+              type="text"
+              className="gh-input"
+              aria-label="GitHub repository URL"
+              placeholder="github.com/owner/repo"
+              value={repoUrl}
+              onChange={e => setRepoUrl(e.target.value)}
+              disabled={!!busy}
+            />
+            <div className="gh-row">
+              <input
+                type="text"
+                className="gh-input gh-input-sm"
+                aria-label="Branch (optional)"
+                placeholder="Branch (opt.)"
+                value={repoBranch}
+                onChange={e => setRepoBranch(e.target.value)}
+                disabled={!!busy}
+              />
+              <input
+                type="text"
+                className="gh-input gh-input-sm"
+                aria-label="Subpath (optional)"
+                placeholder="Folder (opt.)"
+                value={repoSubpath}
+                onChange={e => setRepoSubpath(e.target.value)}
+                disabled={!!busy}
+              />
+            </div>
+            <button type="submit" className="gh-submit" disabled={!!busy || !repoUrl.trim()}>
+              <IconGitHub />
+              <span>Connect Repo</span>
+            </button>
+            <span className="gh-hint">Live via GitHub API · No cloning or indexing</span>
+          </form>
+        )}
 
         <div className="sidebar-section">
           <div className="section-label">
@@ -359,12 +480,13 @@ export default function App() {
             onClick={() => setDocId('')}
           >
             <IconLayers />
-            <span className="scope-name">All documents</span>
+            <span className="scope-name">All uploaded files</span>
           </button>
 
           <div className="doc-list">
             {docs.map(d => {
-              const ext = fileExt(d.name);
+              const isRepo = d.sourceType === 'github';
+              const ext = isRepo ? 'REPO' : fileExt(d.name);
               const active = docId === d._id;
               return (
                 <div className={`doc-item ${active ? 'active' : ''}`} key={d._id}>
@@ -372,14 +494,18 @@ export default function App() {
                     <span className={`ext-badge ext-${ext.toLowerCase()}`}>{ext}</span>
                     <span className="doc-meta">
                       <span className="doc-name" title={d.name}>{d.name}</span>
-                      <span className="doc-chunks">{d.chunks} chunk{d.chunks === 1 ? '' : 's'}</span>
+                      <span className="doc-chunks">
+                        {isRepo
+                          ? `${d.fileCount || 0} files · ${d.branch || 'main'}`
+                          : `${d.chunks} chunk${d.chunks === 1 ? '' : 's'}`}
+                      </span>
                     </span>
                   </button>
                   <button
                     type="button"
                     className="doc-delete"
                     aria-label={'Delete ' + d.name}
-                    title="Delete document"
+                    title={isRepo ? 'Disconnect repository' : 'Delete document'}
                     onClick={() => remove(d._id)}
                     disabled={!!busy}
                   >
@@ -389,27 +515,33 @@ export default function App() {
               );
             })}
             {docs.length === 0 && (
-              <p className="lib-empty">No documents yet. Upload one above to begin indexing.</p>
+              <p className="lib-empty">Upload a document or connect a public GitHub repo above.</p>
             )}
           </div>
         </div>
 
         <div className="sidebar-footer">
           <span className={`status-dot ${busy ? 'working' : ''}`} />
-          <span className="status-text" role="status">{busy || 'Ready · Local Llama 3.2'}</span>
+          <span className="status-text" role="status">{busy || readyLabel}</span>
         </div>
       </aside>
 
       <div className="workspace">
         <header className="topbar">
           <div className="topbar-scope">
-            <span className="topbar-label">Searching</span>
-            <span className="scope-chip">{selectedDoc ? selectedDoc.name : `All documents (${docs.length})`}</span>
+            <span className="topbar-label">{isRepoSelected ? 'Reading repo' : 'Searching'}</span>
+            <span className="scope-chip">
+              {selectedDoc
+                ? isRepoSelected
+                  ? `${selectedDoc.name} (${selectedDoc.branch})`
+                  : selectedDoc.name
+                : `All uploaded files (${uploadedFileCount})`}
+            </span>
           </div>
           <div className="topbar-actions">
             <button
               type="button"
-              className={`model-pill ${status?.online ? (loadedModel ? 'loaded' : 'idle') : 'offline'}`}
+              className={`model-pill ${status?.online ? (status.provider === 'ollama' ? (loadedModel ? 'loaded' : 'idle') : 'loaded') : 'offline'}`}
               onClick={() => openInspector(null)}
               title="Open Pipeline & Model Inspector"
             >
@@ -418,8 +550,10 @@ export default function App() {
                 {!status
                   ? 'Checking model…'
                   : status.online
-                    ? `${status.configuredModel} · ${loadedModel ? 'Loaded' : 'Idle'}`
-                    : 'Ollama offline'}
+                    ? status.provider === 'ollama'
+                      ? `${status.configuredModel} · ${loadedModel ? 'Loaded' : 'Idle'}`
+                      : `${status.configuredModel} · Ready`
+                    : `${providerLabel(status)} ${status.provider === 'ollama' ? 'offline' : 'key missing'}`}
               </span>
             </button>
             {turns.length > 0 && (
@@ -435,27 +569,29 @@ export default function App() {
           <div className="chat-inner">
             {!turns.length && (
               <section className="hero">
-                <div className="hero-icon"><IconSpark /></div>
-                <h2>Ask anything across your documents</h2>
+                <div className="hero-icon">{isRepoSelected ? <IconGitHub /> : <IconSpark />}</div>
+                <h2>{isRepoSelected ? `Ask anything about ${selectedDoc.name}` : 'Ask anything across your documents'}</h2>
                 <p>
-                  Every answer streams live from your local model and links back to the exact
-                  source passages with clickable <span className="cite-demo">1</span> citations.
+                  {isRepoSelected
+                    ? 'Reads the latest files live from GitHub with zero cloning or local indexing, with clickable '
+                    : 'Every answer streams live and links back to the exact source passages with clickable '}
+                  <span className="cite-demo">1</span> citations.
                 </p>
                 <div className="starters">
-                  {STARTERS.map(prompt => (
+                  {starters.map(prompt => (
                     <button
                       key={prompt}
                       type="button"
                       className="starter-chip"
-                      disabled={!!busy || !docs.length}
+                      disabled={!!busy || (!isRepoSelected && !uploadedFileCount)}
                       onClick={() => submitQuestion(prompt)}
                     >
                       {prompt}
                     </button>
                   ))}
                 </div>
-                {!docs.length && (
-                  <p className="hero-note">Upload a PDF, TXT, or MD file on the left to unlock starter prompts.</p>
+                {!isRepoSelected && !uploadedFileCount && (
+                  <p className="hero-note">Upload a PDF, TXT, or MD file—or connect a public GitHub repo—on the left to start.</p>
                 )}
               </section>
             )}
@@ -501,7 +637,7 @@ export default function App() {
                   {t.sources.length > 0 && (
                     <div className="sources">
                       <div className="sources-title">
-                        {t.sources.length} source passage{t.sources.length === 1 ? '' : 's'} retrieved
+                        {t.sources.length} {t.sources[0]?.isCode ? 'file' : 'source passage'}{t.sources.length === 1 ? '' : 's'} {t.sources[0]?.isCode ? 'read live from GitHub' : 'retrieved'}
                       </div>
                       {t.sources.map((s, n) => {
                         const key = `${i}-${n}`;
@@ -514,16 +650,40 @@ export default function App() {
                           >
                             <summary>
                               <span className="source-num">{n + 1}</span>
-                              <span className="source-name">{s.name}</span>
+                              <span className="source-name" title={s.name}>{s.name}</span>
                               {s.page ? <span className="page-pill">p. {s.page}</span> : null}
-                              <span className="score-wrap" title={`Cosine similarity: ${s.score.toFixed(2)}`}>
-                                <span className="score-bar">
-                                  <span className="score-fill" style={{ width: `${pct}%` }} />
+                              {s.isCode && s.endLine ? (
+                                <span className="page-pill">L{s.startLine || 1}–{s.endLine}</span>
+                              ) : null}
+                              {s.isCode ? (
+                                s.url ? (
+                                  <a
+                                    href={s.url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="gh-link-pill"
+                                    onClick={e => e.stopPropagation()}
+                                  >
+                                    <span>GitHub</span>
+                                    <IconExternal />
+                                  </a>
+                                ) : (
+                                  <span className="live-pill">LIVE</span>
+                                )
+                              ) : (
+                                <span className="score-wrap" title={`Cosine similarity: ${s.score.toFixed(2)}`}>
+                                  <span className="score-bar">
+                                    <span className="score-fill" style={{ width: `${pct}%` }} />
+                                  </span>
+                                  <span className="score-text">{pct}%</span>
                                 </span>
-                                <span className="score-text">{pct}%</span>
-                              </span>
+                              )}
                             </summary>
-                            <p className="source-text">{s.text}</p>
+                            {s.isCode ? (
+                              <pre className="source-code"><code>{s.text}</code></pre>
+                            ) : (
+                              <p className="source-text">{s.text}</p>
+                            )}
                           </details>
                         );
                       })}
@@ -589,24 +749,24 @@ export default function App() {
                 <div className="insp-label">Model &amp; Runtime</div>
                 <div className="kv-grid">
                   <div className="kv-card">
-                    <span>Ollama</span>
+                    <span>{providerLabel(status)}</span>
                     <strong className={status?.online ? 'ok-text' : 'err-text'}>
-                      {status?.online ? 'Online' : 'Offline'}
+                      {status?.online ? 'Ready' : status?.provider === 'ollama' ? 'Offline' : 'Missing key'}
                     </strong>
                   </div>
                   <div className="kv-card">
                     <span>Database</span>
                     <strong className={status?.db === 'connected' ? 'ok-text' : 'err-text'}>
-                      {status?.db === 'connected' ? 'Atlas OK' : 'Disconnected'}
+                      {status?.db === 'connected' ? 'Connected' : 'Disconnected'}
                     </strong>
                   </div>
                   <div className="kv-card">
-                    <span>Retrieval</span>
+                    <span>Doc retrieval</span>
                     <strong>{status?.retrievalMode === 'atlas-vector-search' ? '$vectorSearch' : 'Local cosine'}</strong>
                   </div>
                   <div className="kv-card">
-                    <span>Min score</span>
-                    <strong>{status?.minScore ?? 0.25}</strong>
+                    <span>GitHub token</span>
+                    <strong>{status?.githubTokenConfigured ? 'Set (5k/hr)' : 'Public (60/hr)'}</strong>
                   </div>
                 </div>
 
@@ -627,9 +787,17 @@ export default function App() {
                   </div>
                 ) : (
                   <p className="insp-muted">
-                    {status?.online
-                      ? `${status.configuredModel} is currently idle (unloaded from RAM). Ask a question to load it.`
-                      : 'Cannot reach Ollama on http://127.0.0.1:11434.'}
+                    {status?.provider === 'openai-compat'
+                      ? status.online
+                        ? `Using cloud model ${status.configuredModel} via ${status.baseUrl}. Zero local CPU/RAM used.`
+                        : status.hint || 'Set LLM_API_KEY in server/.env to enable cloud answers.'
+                      : status?.provider === 'anthropic'
+                        ? status.online
+                          ? `Using Anthropic model ${status.configuredModel}.`
+                          : status.hint || 'Set ANTHROPIC_API_KEY in server/.env to enable Claude.'
+                        : status?.online
+                          ? `${status.configuredModel} is currently idle (unloaded from RAM). Ask a question to load it.`
+                          : 'Cannot reach Ollama on http://127.0.0.1:11434.'}
                   </p>
                 )}
 

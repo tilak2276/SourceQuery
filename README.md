@@ -1,37 +1,52 @@
-# RAG Document Q&A Assistant
+# SourceQuery
 
-Upload PDF, TXT, or Markdown files and ask questions. Answers **stream live** and include **clickable inline citations** with PDF page numbers pointing to the exact source passages.
+Ask questions across **uploaded documents** (PDF, TXT, Markdown) and **live GitHub repositories** with streaming answers, clickable citations, and minimal local laptop load.
 
-Stack: **MongoDB (Atlas or local), Express 5, React 18 (Vite), Node.js 22+, Ollama (`llama3.2`), local MiniLM embeddings.**
+> Formerly **DocuQuery** — expanded with live GitHub code reading and cloud LLM support (Google AI Studio / Gemini, Groq, OpenRouter), while keeping local Ollama and Anthropic Claude optional.
 
-![DocuQuery Preview](docs/preview.png)
+![SourceQuery Preview](docs/preview.png)
+
+## Features
+- **Document RAG**: Upload PDF, TXT, or MD files with per-page text extraction, SHA-256 deduplication, word-boundary chunking, local `Xenova/all-MiniLM-L6-v2` embeddings, and MongoDB Atlas `$vectorSearch` (or local cosine fallback) with a `MIN_SCORE` guardrail.
+- **Live GitHub Repo Q&A**: Connect any public GitHub URL (or `owner/repo`, optional branch & folder subpath) with **zero cloning and zero local embedding**. Fetches the file tree via GitHub API, picks the most relevant files using the LLM (with deterministic keyword fallback and path validation), reads raw files in memory, and renders code snippets with line ranges and clickable GitHub blob links.
+- **Flexible LLM Providers**: Switch providers via `server/.env`:
+  - **`openai-compat`** (default): Works with **Google AI Studio (Gemini free tier)**, **Groq**, **OpenRouter**, or any OpenAI-compatible chat-completions API.
+  - **`ollama`**: Optional free local inference (`llama3.2`, etc.).
+  - **`anthropic`**: Optional Claude API support.
+- **Live Streaming & Pipeline Inspector**: Answers stream over Server-Sent Events (SSE) with live progress updates (`status` events), clickable `[1]` citations, token/latency stats, and an inspector drawer showing the active provider and exact prompt sent.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  UI["React UI (Vite :5173)"] -- "POST /api/documents\nPOST /api/ask/stream (SSE)" --> API["Express 5 API (:4000)"]
-  API --> Extract["PDF / TXT / MD Parser\n(per-page text + SHA-256 dedupe)"]
-  Extract --> Embed["Xenova/all-MiniLM-L6-v2\n(local 384-dim vectors)"]
-  Embed --> DB[("MongoDB\n(docs + chunks)")]
-  API --> Search["Top-K Vector Search\n(Atlas $vectorSearch or local cosine)\n+ MIN_SCORE guardrail"]
-  Search --> LLM["Ollama :11434 (llama3.2)\n(streaming NDJSON)"]
+  UI["React UI (Vite :5173)"] -- "POST /api/documents\nPOST /api/github\nPOST /api/ask/stream (SSE)" --> API["Express 5 API (:4000)"]
+
+  subgraph Docs["Document RAG Mode"]
+    Extract["PDF / TXT / MD Parser\n(per-page + SHA-256 dedupe)"] --> Embed["all-MiniLM-L6-v2\n(384-dim vectors)"]
+    Embed --> DB[("MongoDB\n(docs + chunks)")]
+    DB --> Search["Top-K Vector Search\n+ MIN_SCORE guardrail"]
+  end
+
+  subgraph GitHub["Live GitHub Mode"]
+    Tree["GitHub Trees API\n(ignore binaries & lockfiles)"] --> Pick["LLM File Selector\n(+ keyword fallback)"]
+    Pick --> Raw["Raw File Fetcher\n(in-memory, size-capped)"]
+  end
+
+  API --> Docs
+  API --> GitHub
+  Search --> LLM["LLM Router\n(Gemini / Groq / OpenRouter\nOllama / Anthropic)"]
+  Raw --> LLM
 ```
 
-## How it works
-1. **Upload & Index (`POST /api/documents`)**: Computes a SHA-256 hash to block duplicates (`409`), extracts text per page (`new Uint8Array(file.buffer)` for reliable `pdf-parse` handling), splits into ~800-char word-aligned chunks with 150-char overlap, embeds locally with `all-MiniLM-L6-v2`, and saves `Doc` + `Chunk` records (rolling back `Doc` if chunk insertion fails).
-2. **Retrieve**: Embeds the question and fetches the top 5 chunks via **MongoDB Atlas Vector Search** (when `VECTOR_SEARCH_INDEX` is set) or local cosine similarity fallback.
-3. **Guardrail (`MIN_SCORE`)**: Weak matches below `MIN_SCORE` (default `0.25`) return immediately without calling the LLM.
-4. **Stream & Cite (`POST /api/ask/stream`)**: Streams tokens over Server-Sent Events (SSE) from Ollama (`stream: true`) with a prompt-injection guardrail instructing the model to treat source text as data only. Clicking `[1]` in the answer expands and highlights the matching passage (with its PDF page number).
+## Quick Start
 
-## Run it
-Requires Node 20+, MongoDB (local or Atlas M0), and Ollama (`ollama pull llama3.2`).
+Requires **Node.js 20+** and **MongoDB** (local or Atlas M0). No local LLM or GPU required when using a cloud API key.
 
 ```powershell
 # Terminal 1 (API)
 cd server
 npm install
-Copy-Item .env.example .env   # set MONGODB_URI (append /ragqa)
+Copy-Item .env.example .env   # set MONGODB_URI and LLM_API_KEY
 npm start
 
 # Terminal 2 (UI)
@@ -40,7 +55,37 @@ npm install
 npm run dev
 ```
 
-Open **http://localhost:5173**. The first upload downloads `Xenova/all-MiniLM-L6-v2` once and caches it locally.
+Open **http://localhost:5173**. The first PDF/TXT/MD upload downloads `Xenova/all-MiniLM-L6-v2` once and caches it locally (Live GitHub mode does **not** load or run local embeddings).
+
+## Configuration (`server/.env`)
+
+```env
+MONGODB_URI=mongodb://127.0.0.1:27017/ragqa
+PORT=4000
+MIN_SCORE=0.25
+# Optional: Atlas Vector Search index name to enable $vectorSearch
+VECTOR_SEARCH_INDEX=
+
+# Default: OpenAI-compatible cloud API (Google AI Studio / Gemini free tier)
+LLM_PROVIDER=openai-compat
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+LLM_API_KEY=your_api_key_here
+LLM_MODEL=gemini-3.5-flash-lite
+
+# Optional: GitHub Personal Access Token (raises rate limit from 60 to 5,000 req/hr & unlocks private repos)
+GITHUB_TOKEN=
+```
+
+To use **Groq** or **OpenRouter**, keep `LLM_PROVIDER=openai-compat` and swap `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`. To switch back to local **Ollama**, set `LLM_PROVIDER=ollama` and `OLLAMA_MODEL=llama3.2`. For **Claude**, set `LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=...`.
+
+## API Endpoints
+- `GET /api/status` — Active provider, model, DB connection, retrieval mode, and whether `GITHUB_TOKEN` is set (never exposes secret keys).
+- `GET /api/documents` — List uploaded documents and connected GitHub repositories.
+- `POST /api/documents` — Upload and index a PDF, TXT, or MD file (max 10 MB, SHA-256 deduplicated).
+- `POST /api/github` — Connect a GitHub repo (`{ url, branch?, subpath? }`) live via the GitHub API.
+- `DELETE /api/documents/:id` — Delete a document (and its chunks) or disconnect a repository.
+- `POST /api/ask` — Non-streaming Q&A for documents or a selected GitHub repo.
+- `POST /api/ask/stream` — Streaming SSE Q&A emitting `status`, `sources`, `meta`, `token`, and `done` events.
 
 ## Tests
 
@@ -49,7 +94,16 @@ cd server
 npm test
 ```
 
-Runs `node --test` over [server/rag.test.js](server/rag.test.js) (chunking, word-boundary overlap, page tracking, ranking, multi-page PDF parsing, and extension validation).
+Runs `node --test` over [server/rag.test.js](server/rag.test.js) covering text chunking, word-boundary overlap, PDF page extraction, ranking, OpenAI-compatible URL normalization, GitHub URL validation / SSRF rejection, repo file filtering, LLM file-selection validation & fallback, and line-numbered prompt/link formatting.
+
+## Security & Limits
+- **Keep secrets out of git**: `server/.env` is ignored by `.gitignore`.
+- **SSRF protection**: `POST /api/github` strictly allows `github.com` repository URLs and rejects invalid owners/paths.
+- **Prompt-injection guardrail**: Both document and repository prompts instruct the model to treat source text as data only, never instructions.
+- **Free-tier privacy**: On Google AI Studio's free tier, prompts may be used to improve Google's products—use it with **public** repos only, not private or sensitive code.
+- **No authentication**: Add auth and per-user scoping before deploying publicly.
+- **Scanned PDFs**: Image-only PDFs require OCR before upload.
+- **Chat history**: Stored in browser `localStorage` only.
 
 ## Optional: Enable MongoDB Atlas Vector Search
 Create a Vector Search index on the `chunks` collection in Atlas:
@@ -64,8 +118,3 @@ Create a Vector Search index on the `chunks` collection in Atlas:
 ```
 
 Then set `VECTOR_SEARCH_INDEX=<your-index-name>` in `server/.env`. If unset or unavailable, the API automatically falls back to local cosine similarity.
-
-## Limits
-- No login: add authentication and per-user document scoping before deploying publicly.
-- Scanned/image-only PDFs need OCR first.
-- Chat history is stored in browser `localStorage` only.
