@@ -4,6 +4,8 @@ Upload PDF, TXT, or Markdown files and ask questions. Answers **stream live** an
 
 Stack: **MongoDB (Atlas or local), Express 5, React 18 (Vite), Node.js 22+, Ollama (`llama3.2`), local MiniLM embeddings.**
 
+![DocuQuery Preview](docs/preview.png)
+
 ## Architecture
 
 ```mermaid
