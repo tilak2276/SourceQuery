@@ -91,7 +91,7 @@ export function parseGitHubUrl(input, branchOverride = '', subpathOverride = '')
 function githubHeaders() {
   const headers = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'SourceQuery-RAG',
+    'User-Agent': 'Grounded-RAG',
     'X-GitHub-Api-Version': '2022-11-28',
   };
   const token = process.env.GITHUB_TOKEN?.trim();

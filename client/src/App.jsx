@@ -307,8 +307,8 @@ function AuthScreen({ onAuthenticated }) {
         <div className="brand">
           <span className="brand-mark"><IconLogo /></span>
           <div className="brand-text">
-            <h1>SourceQuery</h1>
-            <span className="brand-sub">Documents &amp; GitHub</span>
+            <h1>Grounded</h1>
+            <span className="brand-sub">Docs, Repos &amp; Interviews</span>
           </div>
         </div>
 
@@ -696,8 +696,8 @@ export default function App() {
           <div className="brand">
             <span className="brand-mark"><IconLogo /></span>
             <div className="brand-text">
-              <h1>SourceQuery</h1>
-              <span className="brand-sub">Documents &amp; GitHub</span>
+              <h1>Grounded</h1>
+              <span className="brand-sub">Docs, Repos &amp; Interviews</span>
             </div>
           </div>
           <button

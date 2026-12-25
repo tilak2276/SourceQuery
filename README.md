@@ -1,12 +1,10 @@
-# SourceQuery
+# Grounded
 
-![SourceQuery](docs/hero.jpg)
+Ask questions and practice endless mock interviews across **uploaded documents** (PDF, TXT, Markdown) and **live GitHub repositories** with streaming answers, clickable citations, per-user authentication, and minimal local load.
 
-Ask questions and practice mock interviews across **uploaded documents** (PDF, TXT, Markdown) and **live GitHub repositories** with streaming answers, clickable citations, per-user authentication, and minimal local laptop load.
+![Grounded Q&A Preview](docs/preview.png)
 
-> Formerly **DocuQuery** — expanded with live GitHub code reading, endless interview mode with model answers, built-in authentication, and cloud LLM support (Google AI Studio / Gemini, Groq, OpenRouter), while keeping local Ollama and Anthropic Claude optional.
-
-![SourceQuery UI Preview](docs/preview.png)
+![Grounded Interview Mode Preview](docs/interview-preview.png)
 
 ## Features
 - **Document RAG**: Upload PDF, TXT, or MD files with per-page text extraction, SHA-256 deduplication, word-boundary chunking, local `Xenova/all-MiniLM-L6-v2` embeddings, and MongoDB Atlas `$vectorSearch` (or local cosine fallback) with a `MIN_SCORE` guardrail.
@@ -23,11 +21,11 @@ Ask questions and practice mock interviews across **uploaded documents** (PDF, T
 
 ```mermaid
 flowchart LR
-  UI["React UI (Vite :5173)"] -- "POST /api/documents\nPOST /api/github\nPOST /api/ask/stream (SSE)" --> API["Express 5 API (:4000)"]
+  UI["React UI (Vite :5173)"] -- "POST /api/documents\nPOST /api/github\nPOST /api/ask/stream (SSE)\nPOST /api/interview/*" --> API["Express 5 API (:4000)"]
 
   subgraph Docs["Document RAG Mode"]
     Extract["PDF / TXT / MD Parser\n(per-page + SHA-256 dedupe)"] --> Embed["all-MiniLM-L6-v2\n(384-dim vectors)"]
-    Embed --> DB[("MongoDB\n(docs + chunks)")]
+    Embed --> DB[("MongoDB\n(users, sessions, docs, chunks)")]
     DB --> Search["Top-K Vector Search\n+ MIN_SCORE guardrail"]
   end
 
@@ -125,6 +123,7 @@ Create a Vector Search index on the `chunks` collection in Atlas:
 {
   "fields": [
     { "type": "vector", "path": "embedding", "numDimensions": 384, "similarity": "cosine" },
+    { "type": "filter", "path": "userId" },
     { "type": "filter", "path": "docId" }
   ]
 }
