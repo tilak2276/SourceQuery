@@ -1,43 +1,60 @@
 import { useEffect, useRef, useState } from 'react';
+import InterviewPanel from './InterviewPanel.jsx';
 
-const STORAGE_KEY = 'rag-qa-turns';
 const DOC_STARTERS = [
-  'Summarize the main points of this document.',
-  'What key numbers, dates, or deadlines are mentioned?',
-  'List the most important skills, policies, or requirements.',
+  'Summarize the main points of this document',
+  'List key numbers, dates, and deadlines mentioned',
+  'Extract the most important policies or requirements',
 ];
 const REPO_STARTERS = [
-  'What does this repository do and how is it structured?',
-  'Walk me through the main entry point and core flow.',
-  'Where are the API routes, config, or key logic defined?',
+  'Explain how this repository is structured',
+  'Walk through the main entry point and core flow',
+  'Locate API routes, configuration, and key logic',
 ];
 
-async function api(path, options) {
-  const res = await fetch('/api' + path, options);
+function storageKeyFor(userId) {
+  return `rag-qa-turns:${userId}`;
+}
+
+async function api(path, options = {}, { onUnauthorized } = {}) {
+  const res = await fetch('/api' + path, {
+    credentials: 'include',
+    ...options,
+  });
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Cannot reach the server. Is it running?');
+  if (res.status === 401 && onUnauthorized) {
+    onUnauthorized();
+    throw new Error(data.error || 'Session expired, sign in again');
+  }
+  if (!res.ok) throw new Error(data.error || 'Cannot reach the server');
   return data;
 }
 
-function loadTurns() {
+function loadTurns(userId) {
+  if (!userId) return [];
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+    const saved = JSON.parse(localStorage.getItem(storageKeyFor(userId)) || '[]');
     return Array.isArray(saved) ? saved : [];
   } catch {
     return [];
   }
 }
 
-async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone }) {
+async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone, onUnauthorized }) {
   const res = await fetch('/api/ask/stream', {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  if (res.status === 401 && onUnauthorized) {
+    onUnauthorized();
+    throw new Error('Session expired, sign in again');
+  }
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || 'Cannot reach the server. Is it running?');
+    throw new Error(data.error || 'Cannot reach the server');
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -62,7 +79,7 @@ async function streamAsk(payload, { onStatus, onSources, onMeta, onToken, onDone
       else if (event === 'meta') onMeta?.(data);
       else if (event === 'token') onToken(data.token);
       else if (event === 'done') onDone?.(data);
-      else if (event === 'error') throw new Error(data.error || 'Streaming failed.');
+      else if (event === 'error') throw new Error(data.error || 'Streaming failed');
     }
   }
 }
@@ -76,12 +93,19 @@ function formatBytes(bytes = 0) {
 
 function formatMs(ms = 0) {
   if (!ms) return '0 ms';
-  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms} ms`;
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`;
 }
 
 function fileExt(name = '') {
   const m = name.match(/\.([a-z0-9]+)$/i);
   return m ? m[1].toUpperCase() : 'DOC';
+}
+
+function providerLabel(status) {
+  if (!status) return 'LLM';
+  if (status.provider === 'openai-compat') return 'Cloud API';
+  if (status.provider === 'anthropic') return 'Anthropic';
+  return 'Ollama';
 }
 
 function renderAnswer(text, sources, turnIdx, onCite) {
@@ -104,92 +128,279 @@ function renderAnswer(text, sources, turnIdx, onCite) {
   });
 }
 
-/* Crisp inline SVG icons */
+/* Uniform 16x16, 1.5-stroke line icons */
+const IconProps = {
+  width: 16,
+  height: 16,
+  viewBox: '0 0 24 24',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.5,
+  strokeLinecap: 'round',
+  strokeLinejoin: 'round',
+  'aria-hidden': true,
+};
+
 const IconLogo = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-    <path d="M14 2v6h6" />
-    <path d="m9 15 2 2 4-4" />
+  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+    <rect x="2.5" y="2.5" width="15" height="15" rx="3.5" stroke="currentColor" strokeWidth="1.5" />
+    <path d="M6.5 2.5v15" stroke="var(--accent)" strokeWidth="1.5" />
+    <path d="M9.5 7.5h4.5M9.5 10.5h4.5M9.5 13.5h2.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
   </svg>
 );
+
 const IconUpload = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
     <polyline points="17 8 12 3 7 8" />
     <line x1="12" y1="3" x2="12" y2="15" />
   </svg>
 );
+
+const IconGitBranch = () => (
+  <svg {...IconProps}>
+    <line x1="6" y1="3" x2="6" y2="15" />
+    <circle cx="18" cy="6" r="3" />
+    <circle cx="6" cy="18" r="3" />
+    <path d="M18 9a9 9 0 0 1-9 9" />
+  </svg>
+);
+
 const IconLayers = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <polygon points="12 2 2 7 12 12 22 7 12 2" />
     <polyline points="2 17 12 22 22 17" />
     <polyline points="2 12 12 17 22 12" />
   </svg>
 );
+
 const IconTrash = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <polyline points="3 6 5 6 21 6" />
     <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
     <path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
   </svg>
 );
+
 const IconSend = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <line x1="12" y1="19" x2="12" y2="5" />
     <polyline points="5 12 12 5 19 12" />
   </svg>
 );
-const IconSpark = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-    <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
+
+const IconArrowRight = () => (
+  <svg {...IconProps}>
+    <line x1="5" y1="12" x2="19" y2="12" />
+    <polyline points="12 5 19 12 12 19" />
   </svg>
 );
+
 const IconClose = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <line x1="18" y1="6" x2="6" y2="18" />
     <line x1="6" y1="6" x2="18" y2="18" />
   </svg>
 );
+
 const IconActivity = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
   </svg>
 );
+
 const IconRefresh = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <polyline points="23 4 23 10 17 10" />
     <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
   </svg>
 );
+
 const IconCopy = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
   </svg>
 );
 
-function providerLabel(status) {
-  if (!status) return 'LLM';
-  if (status.provider === 'openai-compat') return 'Cloud API';
-  if (status.provider === 'anthropic') return 'Anthropic';
-  return 'Ollama';
-}
-
-const IconGitHub = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-    <path d="M12 .5a12 12 0 0 0-3.79 23.4c.6.1.82-.26.82-.58v-2.03c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.1-.75.08-.73.08-.73 1.21.08 1.85 1.24 1.85 1.24 1.08 1.85 2.83 1.32 3.52 1.01.11-.78.42-1.32.76-1.62-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.69.83.57A12 12 0 0 0 12 .5z" />
+const IconCheck = () => (
+  <svg {...IconProps}>
+    <polyline points="20 6 9 17 4 12" />
   </svg>
 );
 
 const IconExternal = () => (
-  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+  <svg {...IconProps}>
     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
     <polyline points="15 3 21 3 21 9" />
     <line x1="10" y1="14" x2="21" y2="3" />
   </svg>
 );
 
+const IconChevronDown = () => (
+  <svg {...IconProps}>
+    <polyline points="6 9 12 15 18 9" />
+  </svg>
+);
+
+const IconPanelLeft = () => (
+  <svg {...IconProps}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <line x1="9" y1="3" x2="9" y2="21" />
+  </svg>
+);
+
+const IconFileText = () => (
+  <svg {...IconProps}>
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="8" y1="13" x2="16" y2="13" />
+    <line x1="8" y1="17" x2="13" y2="17" />
+  </svg>
+);
+
+const IconLogOut = () => (
+  <svg {...IconProps}>
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+    <polyline points="16 17 21 12 16 7" />
+    <line x1="21" y1="12" x2="9" y2="12" />
+  </svg>
+);
+
+function AuthScreen({ onAuthenticated }) {
+  const [mode, setMode] = useState('login');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+
+  const isRegister = mode === 'register';
+
+  const switchMode = next => {
+    setMode(next);
+    setError('');
+  };
+
+  const handleSubmit = async e => {
+    e.preventDefault();
+    if (submitting) return;
+    setError('');
+    setSubmitting(true);
+    try {
+      const data = await api(isRegister ? '/auth/register' : '/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(isRegister ? { name, email, password } : { email, password }),
+      });
+      onAuthenticated(data.user);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <div className="brand">
+          <span className="brand-mark"><IconLogo /></span>
+          <div className="brand-text">
+            <h1>SourceQuery</h1>
+            <span className="brand-sub">Documents &amp; GitHub</span>
+          </div>
+        </div>
+
+        <div className="source-tabs" role="tablist" aria-label="Authentication mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isRegister}
+            className={`source-tab ${!isRegister ? 'active' : ''}`}
+            onClick={() => switchMode('login')}
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isRegister}
+            className={`source-tab ${isRegister ? 'active' : ''}`}
+            onClick={() => switchMode('register')}
+          >
+            Create account
+          </button>
+        </div>
+
+        <form className="auth-form" onSubmit={handleSubmit}>
+          {isRegister && (
+            <label className="field-group">
+              <span className="field-label">Name (optional)</span>
+              <input
+                type="text"
+                className="field-input"
+                autoComplete="name"
+                value={name}
+                onChange={e => setName(e.target.value)}
+                disabled={submitting}
+              />
+            </label>
+          )}
+
+          <label className="field-group">
+            <span className="field-label">Email</span>
+            <input
+              type="email"
+              className="field-input"
+              autoComplete="email"
+              required
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              disabled={submitting}
+            />
+          </label>
+
+          <label className="field-group">
+            <span className="field-label">Password</span>
+            <input
+              type="password"
+              className="field-input"
+              autoComplete={isRegister ? 'new-password' : 'current-password'}
+              required
+              minLength={isRegister ? 8 : undefined}
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              disabled={submitting}
+            />
+            {isRegister && <span className="field-hint">At least 8 characters</span>}
+          </label>
+
+          {error && (
+            <div className="error-banner auth-error" role="alert">
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button type="submit" className="btn-primary btn-block auth-submit" disabled={submitting}>
+            {submitting
+              ? isRegister ? 'Creating account' : 'Signing in'
+              : isRegister ? 'Create account' : 'Sign in'}
+          </button>
+        </form>
+
+        <p className="auth-note">
+          Each account has an isolated library of uploaded documents and connected repositories
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authState, setAuthState] = useState('checking');
+  const [mode, setMode] = useState('ask');
   const [docs, setDocs] = useState([]);
   const [docId, setDocId] = useState('');
   const [sourceTab, setSourceTab] = useState('file');
@@ -197,18 +408,20 @@ export default function App() {
   const [repoBranch, setRepoBranch] = useState('');
   const [repoSubpath, setRepoSubpath] = useState('');
   const [question, setQuestion] = useState('');
-  const [turns, setTurns] = useState(loadTurns);
+  const [turns, setTurns] = useState([]);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [activeCite, setActiveCite] = useState('');
   const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [inspectIdx, setInspectIdx] = useState(null);
   const [copied, setCopied] = useState(false);
   const sourceRefs = useRef({});
   const endRef = useRef(null);
   const fileInputRef = useRef(null);
+  const questionInputRef = useRef(null);
 
   const selectedDoc = docs.find(d => d._id === docId);
   const isRepoSelected = selectedDoc?.sourceType === 'github';
@@ -216,9 +429,21 @@ export default function App() {
   const loadedModel = status?.loaded?.[0] || null;
   const inspectedTurn = inspectIdx !== null ? turns[inspectIdx] : [...turns].reverse().find(t => t.meta);
   const starters = isRepoSelected ? REPO_STARTERS : DOC_STARTERS;
-  const readyLabel = status?.configuredModel ? `Ready · ${status.configuredModel}` : 'Ready';
 
-  const load = async () => setDocs(await api('/documents'));
+  const handleUnauthorized = () => {
+    setUser(null);
+    setAuthState('signed-out');
+    setDocs([]);
+    setDocId('');
+    setTurns([]);
+    setStatus(null);
+    setDrawerOpen(false);
+    setSidebarOpen(false);
+    setInspectIdx(null);
+  };
+
+  const authApi = (path, options) => api(path, options, { onUnauthorized: handleUnauthorized });
+  const load = async () => setDocs(await authApi('/documents'));
   const loadStatus = async () => {
     try { setStatus(await api('/status')); } catch { setStatus(null); }
   };
@@ -229,29 +454,78 @@ export default function App() {
   };
 
   useEffect(() => {
+    let active = true;
+    api('/auth/me')
+      .then(data => {
+        if (!active) return;
+        setUser(data.user);
+        setTurns(loadTurns(data.user.id));
+        setAuthState('signed-in');
+      })
+      .catch(() => {
+        if (!active) return;
+        setUser(null);
+        setAuthState('signed-out');
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (authState !== 'signed-in' || !user) return;
     run('', load);
     loadStatus();
     const timer = setInterval(loadStatus, 15000);
     return () => clearInterval(timer);
-  }, []);
+  }, [authState, user?.id]);
 
   useEffect(() => {
-    if (!drawerOpen) return;
-    const onKey = e => { if (e.key === 'Escape') setDrawerOpen(false); };
+    const onKey = e => {
+      if (e.key === 'Escape') {
+        if (drawerOpen) setDrawerOpen(false);
+        else if (sidebarOpen) setSidebarOpen(false);
+      } else if (authState === 'signed-in' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        questionInputRef.current?.focus();
+      }
+    };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [drawerOpen]);
+  }, [authState, drawerOpen, sidebarOpen]);
 
   useEffect(() => {
+    if (authState !== 'signed-in' || !user) return;
     try {
       const doneTurns = turns.filter(t => !t.streaming);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(doneTurns));
+      localStorage.setItem(storageKeyFor(user.id), JSON.stringify(doneTurns));
     } catch { /* ignore storage quota errors */ }
-  }, [turns]);
+  }, [authState, user?.id, turns]);
 
   useEffect(() => {
     if (turns.length) endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [turns]);
+
+  const handleAuthenticated = signedInUser => {
+    setUser(signedInUser);
+    setTurns(loadTurns(signedInUser.id));
+    setError('');
+    setDocId('');
+    setInspectIdx(null);
+    setAuthState('signed-in');
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api('/auth/logout', { method: 'POST' });
+    } catch { /* ignore network errors during logout */ }
+    setError('');
+    setBusy('');
+    handleUnauthorized();
+  };
+
+  const selectScope = id => {
+    setDocId(id);
+    setSidebarOpen(false);
+  };
 
   const jumpToSource = (turnIdx, srcIdx) => {
     const key = `${turnIdx}-${srcIdx}`;
@@ -261,7 +535,7 @@ export default function App() {
       el.open = true;
       el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-    setTimeout(() => setActiveCite(curr => (curr === key ? '' : curr)), 1800);
+    setTimeout(() => setActiveCite(curr => (curr === key ? '' : curr)), 2000);
   };
 
   const clearChat = () => {
@@ -269,7 +543,9 @@ export default function App() {
     setError('');
     setActiveCite('');
     setInspectIdx(null);
-    try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+    if (user) {
+      try { localStorage.removeItem(storageKeyFor(user.id)); } catch { /* ignore */ }
+    }
   };
 
   const openInspector = idx => {
@@ -290,8 +566,8 @@ export default function App() {
     if (!file || busy) return;
     const body = new FormData();
     body.append('file', file);
-    run('Indexing your document…', async () => {
-      await api('/documents', { method: 'POST', body });
+    run('Indexing document', async () => {
+      await authApi('/documents', { method: 'POST', body });
       await load();
     }).then(() => { if (fileInputRef.current) fileInputRef.current.value = ''; });
   };
@@ -307,8 +583,8 @@ export default function App() {
   const connectRepo = e => {
     e.preventDefault();
     if (!repoUrl.trim() || busy) return;
-    run('Connecting GitHub repo…', async () => {
-      const added = await api('/github', {
+    run('Connecting repository', async () => {
+      const added = await authApi('/github', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -321,12 +597,15 @@ export default function App() {
       setRepoBranch('');
       setRepoSubpath('');
       await load();
-      if (added?._id) setDocId(added._id);
+      if (added?._id) {
+        setDocId(added._id);
+        setSidebarOpen(false);
+      }
     });
   };
 
-  const remove = id => run('Removing item…', async () => {
-    await api('/documents/' + id, { method: 'DELETE' });
+  const remove = id => run('Removing item', async () => {
+    await authApi('/documents/' + id, { method: 'DELETE' });
     if (docId === id) setDocId('');
     await load();
   });
@@ -336,18 +615,19 @@ export default function App() {
     if (!q || busy) return;
     const turnIdx = turns.length;
     setQuestion('');
-    setBusy(isRepoSelected ? 'Fetching repo file tree…' : 'Reading sources…');
+    setBusy(isRepoSelected ? 'Fetching file tree' : 'Reading sources');
     setError('');
     setTurns(t => [...t, { question: q, answer: '', sources: [], streaming: true }]);
 
     streamAsk(
       { question: q, docId },
       {
+        onUnauthorized: handleUnauthorized,
         onStatus: msg => {
-          if (msg) setBusy(msg);
+          if (msg) setBusy(msg.replace(/…$/, '').replace(/\.$/, ''));
         },
         onSources: sources => {
-          setBusy(sources.length ? 'Writing answer…' : '');
+          setBusy(sources.length ? 'Writing answer' : '');
           setTurns(t => t.map((item, i) => (i === turnIdx ? { ...item, sources } : item)));
         },
         onMeta: meta => {
@@ -377,127 +657,178 @@ export default function App() {
     submitQuestion(question);
   };
 
+  if (authState === 'checking') {
+    return (
+      <div className="auth-page">
+        <span className="meta-text">Loading</span>
+      </div>
+    );
+  }
+
+  if (authState !== 'signed-in' || !user) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  }
+
+  const modelStatusClass = status?.online
+    ? (status.provider === 'ollama' ? (loadedModel ? 'is-ok' : 'is-idle') : 'is-ok')
+    : 'is-offline';
+
+  const modelStatusText = !status
+    ? 'Checking model'
+    : status.online
+      ? status.provider === 'ollama'
+        ? `${status.configuredModel} · ${loadedModel ? 'Loaded' : 'Idle'}`
+        : status.configuredModel
+      : `${providerLabel(status)} ${status.provider === 'ollama' ? 'offline' : 'key missing'}`;
+
   return (
     <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark"><IconLogo /></div>
-          <div>
-            <h1>SourceQuery</h1>
-            <span className="brand-sub">Docs &amp; GitHub · RAG · Cloud LLM</span>
-          </div>
-        </div>
+      {sidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
-        <div className="source-tabs" role="tablist" aria-label="Add source">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === 'file'}
-            className={`source-tab ${sourceTab === 'file' ? 'active' : ''}`}
-            onClick={() => setSourceTab('file')}
-          >
-            <IconUpload />
-            <span>Upload</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === 'github'}
-            className={`source-tab ${sourceTab === 'github' ? 'active' : ''}`}
-            onClick={() => setSourceTab('github')}
-          >
-            <IconGitHub />
-            <span>GitHub</span>
-          </button>
-        </div>
-
-        {sourceTab === 'file' ? (
-          <label
-            className={`dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`}
-            onDragOver={e => { e.preventDefault(); if (!busy) setDragging(true); }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={onDrop}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.txt,.md"
-              onChange={onFileChange}
-              disabled={!!busy}
-            />
-            <span className="dropzone-icon"><IconUpload /></span>
-            <span className="dropzone-title">Drop file or click to upload</span>
-            <span className="dropzone-hint">PDF, TXT or MD · Max 10 MB</span>
-          </label>
-        ) : (
-          <form className="gh-form" onSubmit={connectRepo}>
-            <input
-              type="text"
-              className="gh-input"
-              aria-label="GitHub repository URL"
-              placeholder="github.com/owner/repo"
-              value={repoUrl}
-              onChange={e => setRepoUrl(e.target.value)}
-              disabled={!!busy}
-            />
-            <div className="gh-row">
-              <input
-                type="text"
-                className="gh-input gh-input-sm"
-                aria-label="Branch (optional)"
-                placeholder="Branch (opt.)"
-                value={repoBranch}
-                onChange={e => setRepoBranch(e.target.value)}
-                disabled={!!busy}
-              />
-              <input
-                type="text"
-                className="gh-input gh-input-sm"
-                aria-label="Subpath (optional)"
-                placeholder="Folder (opt.)"
-                value={repoSubpath}
-                onChange={e => setRepoSubpath(e.target.value)}
-                disabled={!!busy}
-              />
+      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Source library">
+        <div className="brand-row">
+          <div className="brand">
+            <span className="brand-mark"><IconLogo /></span>
+            <div className="brand-text">
+              <h1>SourceQuery</h1>
+              <span className="brand-sub">Documents &amp; GitHub</span>
             </div>
-            <button type="submit" className="gh-submit" disabled={!!busy || !repoUrl.trim()}>
-              <IconGitHub />
-              <span>Connect Repo</span>
-            </button>
-            <span className="gh-hint">Live via GitHub API · No cloning or indexing</span>
-          </form>
-        )}
+          </div>
+          <button
+            type="button"
+            className="icon-btn sidebar-close"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close library"
+          >
+            <IconClose />
+          </button>
+        </div>
 
-        <div className="sidebar-section">
+        <div className="ingest-panel">
+          <div className="source-tabs" role="tablist" aria-label="Add source">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceTab === 'file'}
+              className={`source-tab ${sourceTab === 'file' ? 'active' : ''}`}
+              onClick={() => setSourceTab('file')}
+            >
+              <IconUpload />
+              <span>Upload</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceTab === 'github'}
+              className={`source-tab ${sourceTab === 'github' ? 'active' : ''}`}
+              onClick={() => setSourceTab('github')}
+            >
+              <IconGitBranch />
+              <span>GitHub</span>
+            </button>
+          </div>
+
+          {sourceTab === 'file' ? (
+            <label
+              className={`dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`}
+              onDragOver={e => { e.preventDefault(); if (!busy) setDragging(true); }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={onDrop}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.txt,.md"
+                onChange={onFileChange}
+                disabled={!!busy}
+              />
+              <span className="dropzone-icon"><IconUpload /></span>
+              <span className="dropzone-title">Drop file or browse</span>
+              <span className="dropzone-hint">PDF, TXT, MD up to 10 MB</span>
+            </label>
+          ) : (
+            <form className="gh-form" onSubmit={connectRepo}>
+              <input
+                type="text"
+                className="field-input"
+                aria-label="GitHub repository URL"
+                placeholder="github.com/owner/repo"
+                value={repoUrl}
+                onChange={e => setRepoUrl(e.target.value)}
+                disabled={!!busy}
+              />
+              <div className="gh-row">
+                <input
+                  type="text"
+                  className="field-input"
+                  aria-label="Branch (optional)"
+                  placeholder="Branch"
+                  value={repoBranch}
+                  onChange={e => setRepoBranch(e.target.value)}
+                  disabled={!!busy}
+                />
+                <input
+                  type="text"
+                  className="field-input"
+                  aria-label="Subpath (optional)"
+                  placeholder="Subpath"
+                  value={repoSubpath}
+                  onChange={e => setRepoSubpath(e.target.value)}
+                  disabled={!!busy}
+                />
+              </div>
+              <button type="submit" className="btn-primary btn-block" disabled={!!busy || !repoUrl.trim()}>
+                Connect repository
+              </button>
+              <span className="gh-hint">Reads via GitHub API, no cloning</span>
+            </form>
+          )}
+        </div>
+
+        <nav className="sidebar-section" aria-label="Library">
           <div className="section-label">
             <span>Library</span>
-            <span className="count-pill">{docs.length}</span>
+            <span className="count-meta">{docs.length}</span>
           </div>
 
           <button
             type="button"
             className={`scope-btn ${docId ? '' : 'active'}`}
-            onClick={() => setDocId('')}
+            onClick={() => selectScope('')}
           >
-            <IconLayers />
+            <span className="nav-icon"><IconLayers /></span>
             <span className="scope-name">All uploaded files</span>
+            <span className="scope-count">{uploadedFileCount}</span>
           </button>
 
           <div className="doc-list">
             {docs.map(d => {
               const isRepo = d.sourceType === 'github';
-              const ext = isRepo ? 'REPO' : fileExt(d.name);
+              const ext = isRepo ? 'repo' : fileExt(d.name);
               const active = docId === d._id;
               return (
                 <div className={`doc-item ${active ? 'active' : ''}`} key={d._id}>
-                  <button type="button" className="doc-select" onClick={() => setDocId(d._id)}>
-                    <span className={`ext-badge ext-${ext.toLowerCase()}`}>{ext}</span>
+                  <button type="button" className="doc-select" onClick={() => selectScope(d._id)}>
+                    <span className="nav-icon">
+                      {isRepo ? <IconGitBranch /> : <IconFileText />}
+                    </span>
                     <span className="doc-meta">
                       <span className="doc-name" title={d.name}>{d.name}</span>
-                      <span className="doc-chunks">
-                        {isRepo
-                          ? `${d.fileCount || 0} files · ${d.branch || 'main'}`
-                          : `${d.chunks} chunk${d.chunks === 1 ? '' : 's'}`}
+                      <span className="doc-sub">
+                        {isRepo ? (
+                          <>
+                            <span className="live-dot" aria-hidden="true" />
+                            <span>{d.fileCount || 0} files · {d.branch || 'main'}</span>
+                          </>
+                        ) : (
+                          <span>{ext} · {d.chunks} chunk{d.chunks === 1 ? '' : 's'}</span>
+                        )}
                       </span>
                     </span>
                   </button>
@@ -515,83 +846,153 @@ export default function App() {
               );
             })}
             {docs.length === 0 && (
-              <p className="lib-empty">Upload a document or connect a public GitHub repo above.</p>
+              <p className="lib-empty">Upload a file or connect a public GitHub repo</p>
             )}
           </div>
-        </div>
+        </nav>
 
         <div className="sidebar-footer">
-          <span className={`status-dot ${busy ? 'working' : ''}`} />
-          <span className="status-text" role="status">{busy || readyLabel}</span>
+          {busy ? (
+            <div className="footer-status" role="status">
+              <span className="status-dot is-busy" aria-hidden="true" />
+              <span className="status-text">{busy}</span>
+            </div>
+          ) : (
+            <div className="account-row">
+              <div className="account-meta">
+                <span className="account-name" title={user.email}>{user.name || user.email}</span>
+                {user.name && <span className="account-email" title={user.email}>{user.email}</span>}
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={handleLogout}
+                title="Sign out"
+                aria-label="Sign out"
+              >
+                <IconLogOut />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
       <div className="workspace">
         <header className="topbar">
-          <div className="topbar-scope">
-            <span className="topbar-label">{isRepoSelected ? 'Reading repo' : 'Searching'}</span>
-            <span className="scope-chip">
-              {selectedDoc
-                ? isRepoSelected
-                  ? `${selectedDoc.name} (${selectedDoc.branch})`
-                  : selectedDoc.name
-                : `All uploaded files (${uploadedFileCount})`}
-            </span>
-          </div>
-          <div className="topbar-actions">
+          <div className="topbar-left">
             <button
               type="button"
-              className={`model-pill ${status?.online ? (status.provider === 'ollama' ? (loadedModel ? 'loaded' : 'idle') : 'loaded') : 'offline'}`}
-              onClick={() => openInspector(null)}
-              title="Open Pipeline & Model Inspector"
+              className="icon-btn menu-btn"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open library"
+              aria-expanded={sidebarOpen}
             >
-              <span className="model-dot" />
-              <span>
-                {!status
-                  ? 'Checking model…'
-                  : status.online
-                    ? status.provider === 'ollama'
-                      ? `${status.configuredModel} · ${loadedModel ? 'Loaded' : 'Idle'}`
-                      : `${status.configuredModel} · Ready`
-                    : `${providerLabel(status)} ${status.provider === 'ollama' ? 'offline' : 'key missing'}`}
-              </span>
+              <IconPanelLeft />
             </button>
-            {turns.length > 0 && (
-              <button type="button" className="ghost-btn" onClick={clearChat} disabled={!!busy}>
-                <IconTrash />
-                <span>Clear chat</span>
+            <div className="topbar-scope">
+              <span className="topbar-label">{isRepoSelected ? 'Repository' : 'Scope'}</span>
+              <span className="topbar-sep" aria-hidden="true">/</span>
+              <span className="scope-value" title={selectedDoc ? selectedDoc.name : 'All uploaded files'}>
+                {selectedDoc
+                  ? isRepoSelected
+                    ? `${selectedDoc.name} (${selectedDoc.branch})`
+                    : selectedDoc.name
+                  : `All uploaded files (${uploadedFileCount})`}
+              </span>
+            </div>
+          </div>
+
+          <div className="topbar-actions">
+            <div className="source-tabs topbar-mode" role="tablist" aria-label="Workspace mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'ask'}
+                className={`source-tab ${mode === 'ask' ? 'active' : ''}`}
+                onClick={() => setMode('ask')}
+              >
+                Ask
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'interview'}
+                className={`source-tab ${mode === 'interview' ? 'active' : ''}`}
+                onClick={() => setMode('interview')}
+              >
+                Interview
+              </button>
+            </div>
+            <button
+              type="button"
+              className={`model-btn ${modelStatusClass}`}
+              onClick={() => openInspector(null)}
+              title="Open pipeline inspector"
+            >
+              <span className="status-dot" aria-hidden="true" />
+              <span className="model-btn-text">{modelStatusText}</span>
+            </button>
+            {mode === 'ask' && turns.length > 0 && (
+              <button type="button" className="btn-secondary" onClick={clearChat} disabled={!!busy}>
+                Clear
               </button>
             )}
           </div>
         </header>
 
+        {mode === 'interview' ? (
+          <InterviewPanel
+            selectedDoc={selectedDoc}
+            isRepoSelected={isRepoSelected}
+            uploadedFileCount={uploadedFileCount}
+            authApi={authApi}
+            busy={busy}
+            setBusy={setBusy}
+            setError={setError}
+            error={error}
+            IconExternal={IconExternal}
+            IconChevronDown={IconChevronDown}
+            IconArrowRight={IconArrowRight}
+            IconClose={IconClose}
+          />
+        ) : (
+        <>
         <main className="chat">
           <div className="chat-inner">
             {!turns.length && (
               <section className="hero">
-                <div className="hero-icon">{isRepoSelected ? <IconGitHub /> : <IconSpark />}</div>
-                <h2>{isRepoSelected ? `Ask anything about ${selectedDoc.name}` : 'Ask anything across your documents'}</h2>
-                <p>
-                  {isRepoSelected
-                    ? 'Reads the latest files live from GitHub with zero cloning or local indexing, with clickable '
-                    : 'Every answer streams live and links back to the exact source passages with clickable '}
-                  <span className="cite-demo">1</span> citations.
+                <p className="hero-kicker">
+                  {isRepoSelected ? `${selectedDoc.fileCount || 0} indexed code paths · ${selectedDoc.branch || 'main'}` : `${uploadedFileCount} uploaded document${uploadedFileCount === 1 ? '' : 's'}`}
                 </p>
+                <h2>
+                  {isRepoSelected
+                    ? `Query ${selectedDoc.name} with line citations`
+                    : 'Search your documents with citations'}
+                </h2>
+                <p className="hero-sub">
+                  {isRepoSelected
+                    ? 'Reads files live from GitHub without cloning and links each claim to exact source lines using '
+                    : 'Streams answers grounded in your indexed passages and links each claim to its source with '}
+                  <span className="cite-demo">1</span> markers.
+                </p>
+
                 <div className="starters">
                   {starters.map(prompt => (
                     <button
                       key={prompt}
                       type="button"
-                      className="starter-chip"
+                      className="starter-row"
                       disabled={!!busy || (!isRepoSelected && !uploadedFileCount)}
                       onClick={() => submitQuestion(prompt)}
                     >
-                      {prompt}
+                      <span>{prompt}</span>
+                      <span className="starter-arrow"><IconArrowRight /></span>
                     </button>
                   ))}
                 </div>
+
                 {!isRepoSelected && !uploadedFileCount && (
-                  <p className="hero-note">Upload a PDF, TXT, or MD file—or connect a public GitHub repo—on the left to start.</p>
+                  <p className="hero-note">Add a PDF, TXT, or MD file, or connect a public GitHub repo in the library</p>
                 )}
               </section>
             )}
@@ -602,21 +1003,20 @@ export default function App() {
                   <div className="q-bubble">{t.question}</div>
                 </div>
 
-                <div className="a-card">
+                <div className="a-block">
                   <div className="a-header">
-                    <span className="a-avatar"><IconSpark /></span>
                     <span className="a-label">Answer</span>
-                    {t.streaming && <span className="streaming-pill">Streaming…</span>}
+                    {t.streaming && <span className="meta-text">Streaming</span>}
                     {!t.streaming && (t.stats || t.meta) && (
                       <div className="a-meta-right">
                         {t.stats?.shortCircuited && (
-                          <span className="stat-chip">Skipped LLM</span>
+                          <span className="meta-text">Skipped LLM</span>
                         )}
                         {!t.stats?.shortCircuited && t.stats?.tokensPerSec != null && (
-                          <span className="stat-chip">{t.stats.tokensPerSec} tok/s</span>
+                          <span className="meta-text">{t.stats.tokensPerSec} tok/s</span>
                         )}
                         {!t.stats?.shortCircuited && t.stats?.totalMs > 0 && (
-                          <span className="stat-chip">{formatMs(t.stats.totalMs)}</span>
+                          <span className="meta-text">{formatMs(t.stats.totalMs)}</span>
                         )}
                         <button
                           type="button"
@@ -629,6 +1029,7 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
                   <p className="answer">
                     {renderAnswer(t.answer, t.sources, i, jumpToSource)}
                     {t.streaming && <span className="cursor" aria-hidden="true" />}
@@ -636,57 +1037,67 @@ export default function App() {
 
                   {t.sources.length > 0 && (
                     <div className="sources">
-                      <div className="sources-title">
-                        {t.sources.length} {t.sources[0]?.isCode ? 'file' : 'source passage'}{t.sources.length === 1 ? '' : 's'} {t.sources[0]?.isCode ? 'read live from GitHub' : 'retrieved'}
+                      <div className="sources-head">
+                        <span>
+                          {t.sources.length} {t.sources[0]?.isCode ? 'file' : 'source passage'}{t.sources.length === 1 ? '' : 's'}
+                        </span>
+                        <span className="sources-origin">
+                          {t.sources[0]?.isCode ? 'Live from GitHub' : 'Vector match'}
+                        </span>
                       </div>
-                      {t.sources.map((s, n) => {
-                        const key = `${i}-${n}`;
-                        const pct = Math.max(0, Math.min(100, Math.round(s.score * 100)));
-                        return (
-                          <details
-                            key={n}
-                            ref={el => { sourceRefs.current[key] = el; }}
-                            className={`source-card ${activeCite === key ? 'highlight' : ''}`}
-                          >
-                            <summary>
-                              <span className="source-num">{n + 1}</span>
-                              <span className="source-name" title={s.name}>{s.name}</span>
-                              {s.page ? <span className="page-pill">p. {s.page}</span> : null}
-                              {s.isCode && s.endLine ? (
-                                <span className="page-pill">L{s.startLine || 1}–{s.endLine}</span>
-                              ) : null}
-                              {s.isCode ? (
-                                s.url ? (
-                                  <a
-                                    href={s.url}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="gh-link-pill"
-                                    onClick={e => e.stopPropagation()}
-                                  >
-                                    <span>GitHub</span>
-                                    <IconExternal />
-                                  </a>
-                                ) : (
-                                  <span className="live-pill">LIVE</span>
-                                )
-                              ) : (
-                                <span className="score-wrap" title={`Cosine similarity: ${s.score.toFixed(2)}`}>
-                                  <span className="score-bar">
-                                    <span className="score-fill" style={{ width: `${pct}%` }} />
-                                  </span>
-                                  <span className="score-text">{pct}%</span>
+                      <div className="sources-list">
+                        {t.sources.map((s, n) => {
+                          const key = `${i}-${n}`;
+                          const pct = Math.max(0, Math.min(100, Math.round(s.score * 100)));
+                          return (
+                            <details
+                              key={n}
+                              ref={el => { sourceRefs.current[key] = el; }}
+                              className={`source-card ${activeCite === key ? 'highlight' : ''}`}
+                            >
+                              <summary>
+                                <span className="source-num">{n + 1}</span>
+                                <span className="source-name" title={s.name}>{s.name}</span>
+                                {s.page ? <span className="anchor-tag">p. {s.page}</span> : null}
+                                {s.isCode && s.endLine ? (
+                                  <span className="anchor-tag">L{s.startLine || 1}–{s.endLine}</span>
+                                ) : null}
+                                <span className="source-right">
+                                  {s.isCode ? (
+                                    s.url ? (
+                                      <a
+                                        href={s.url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="gh-link"
+                                        onClick={e => e.stopPropagation()}
+                                      >
+                                        <span>GitHub</span>
+                                        <IconExternal />
+                                      </a>
+                                    ) : (
+                                      <span className="meta-text">Live</span>
+                                    )
+                                  ) : (
+                                    <span className="score-wrap" title={`Cosine similarity: ${s.score.toFixed(2)}`}>
+                                      <span className="score-bar">
+                                        <span className="score-fill" style={{ width: `${pct}%` }} />
+                                      </span>
+                                      <span className="score-text">{pct}%</span>
+                                    </span>
+                                  )}
+                                  <span className="source-chevron" aria-hidden="true"><IconChevronDown /></span>
                                 </span>
+                              </summary>
+                              {s.isCode ? (
+                                <pre className="source-code"><code>{s.text}</code></pre>
+                              ) : (
+                                <p className="source-text">{s.text}</p>
                               )}
-                            </summary>
-                            {s.isCode ? (
-                              <pre className="source-code"><code>{s.text}</code></pre>
-                            ) : (
-                              <p className="source-text">{s.text}</p>
-                            )}
-                          </details>
-                        );
-                      })}
+                            </details>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -708,10 +1119,11 @@ export default function App() {
           )}
           <form className="composer" onSubmit={ask}>
             <input
+              ref={questionInputRef}
               aria-label="Question"
               value={question}
               onChange={e => setQuestion(e.target.value)}
-              placeholder={selectedDoc ? `Ask about ${selectedDoc.name}…` : 'Ask a question about your documents…'}
+              placeholder={selectedDoc ? `Ask about ${selectedDoc.name}` : 'Ask a question'}
               disabled={!!busy}
             />
             <button
@@ -724,6 +1136,8 @@ export default function App() {
             </button>
           </form>
         </div>
+        </>
+        )}
       </div>
 
       {drawerOpen && (
@@ -732,7 +1146,7 @@ export default function App() {
             <div className="drawer-head">
               <div className="drawer-title">
                 <IconActivity />
-                <h3>Pipeline Inspector</h3>
+                <h3>Pipeline inspector</h3>
               </div>
               <div className="drawer-head-actions">
                 <button type="button" className="icon-btn" onClick={loadStatus} title="Refresh status" aria-label="Refresh status">
@@ -746,7 +1160,7 @@ export default function App() {
 
             <div className="drawer-body">
               <section className="insp-section">
-                <div className="insp-label">Model &amp; Runtime</div>
+                <div className="insp-label">Model and runtime</div>
                 <div className="kv-grid">
                   <div className="kv-card">
                     <span>{providerLabel(status)}</span>
@@ -765,8 +1179,8 @@ export default function App() {
                     <strong>{status?.retrievalMode === 'atlas-vector-search' ? '$vectorSearch' : 'Local cosine'}</strong>
                   </div>
                   <div className="kv-card">
-                    <span>GitHub token</span>
-                    <strong>{status?.githubTokenConfigured ? 'Set (5k/hr)' : 'Public (60/hr)'}</strong>
+                    <span>GitHub limit</span>
+                    <strong>{status?.githubTokenConfigured ? '5,000/hr' : '60/hr'}</strong>
                   </div>
                 </div>
 
@@ -774,10 +1188,10 @@ export default function App() {
                   <div className="loaded-card">
                     <div className="loaded-head">
                       <strong>{loadedModel.name}</strong>
-                      <span className="compute-pill">{loadedModel.sizeVramBytes > 0 ? 'GPU' : 'CPU'}</span>
+                      <span className="anchor-tag">{loadedModel.sizeVramBytes > 0 ? 'GPU' : 'CPU'}</span>
                     </div>
                     <div className="loaded-grid">
-                      <span>RAM</span><span>{formatBytes(loadedModel.sizeBytes)}</span>
+                      <span>Memory</span><span>{formatBytes(loadedModel.sizeBytes)}</span>
                       <span>Params</span><span>{loadedModel.params || '—'}</span>
                       <span>Quant</span><span>{loadedModel.quantization || '—'}</span>
                       <span>Context</span><span>{loadedModel.contextLength ?? '—'} tokens</span>
@@ -789,24 +1203,26 @@ export default function App() {
                   <p className="insp-muted">
                     {status?.provider === 'openai-compat'
                       ? status.online
-                        ? `Using cloud model ${status.configuredModel} via ${status.baseUrl}. Zero local CPU/RAM used.`
-                        : status.hint || 'Set LLM_API_KEY in server/.env to enable cloud answers.'
+                        ? `Using cloud model ${status.configuredModel} via ${status.baseUrl}`
+                        : status.hint || 'Set LLM_API_KEY in server/.env to enable cloud answers'
                       : status?.provider === 'anthropic'
                         ? status.online
-                          ? `Using Anthropic model ${status.configuredModel}.`
-                          : status.hint || 'Set ANTHROPIC_API_KEY in server/.env to enable Claude.'
+                          ? `Using Anthropic model ${status.configuredModel}`
+                          : status.hint || 'Set ANTHROPIC_API_KEY in server/.env to enable Claude'
                         : status?.online
-                          ? `${status.configuredModel} is currently idle (unloaded from RAM). Ask a question to load it.`
-                          : 'Cannot reach Ollama on http://127.0.0.1:11434.'}
+                          ? `${status.configuredModel} is currently idle and unloaded from memory`
+                          : 'Cannot reach Ollama on http://127.0.0.1:11434'}
                   </p>
                 )}
 
                 {status?.installed?.length > 0 && (
                   <div className="installed-list">
-                    <span className="insp-sublabel">Installed models:</span>
-                    {status.installed.map(m => (
-                      <span className="installed-chip" key={m.name}>{m.name} ({formatBytes(m.sizeBytes)})</span>
-                    ))}
+                    <span className="insp-sublabel">Installed models</span>
+                    <div className="installed-items">
+                      {status.installed.map(m => (
+                        <span className="anchor-tag" key={m.name}>{m.name} ({formatBytes(m.sizeBytes)})</span>
+                      ))}
+                    </div>
                   </div>
                 )}
               </section>
@@ -814,22 +1230,24 @@ export default function App() {
               <section className="insp-section">
                 <div className="insp-label-row">
                   <span className="insp-label">
-                    {inspectedTurn ? 'Selected Query Telemetry' : 'Query Telemetry'}
+                    {inspectedTurn ? 'Selected query telemetry' : 'Query telemetry'}
                   </span>
                   {inspectedTurn?.meta?.prompt && (
                     <button
                       type="button"
-                      className="copy-btn"
+                      className="btn-secondary btn-xs"
                       onClick={() => copyPrompt(`SYSTEM:\n${inspectedTurn.meta.system}\n\nUSER:\n${inspectedTurn.meta.prompt}`)}
                     >
-                      <IconCopy />
+                      {copied ? <IconCheck /> : <IconCopy />}
                       <span>{copied ? 'Copied' : 'Copy prompt'}</span>
                     </button>
                   )}
                 </div>
 
                 {!inspectedTurn?.meta ? (
-                  <p className="insp-muted">Ask a question to inspect token speed, latency, and the exact prompt sent to Ollama.</p>
+                  <p className="insp-muted">
+                    Ask a question to inspect token speed, latency, and the exact prompt sent to {providerLabel(status)}.
+                  </p>
                 ) : (
                   <>
                     <div className="kv-grid">
